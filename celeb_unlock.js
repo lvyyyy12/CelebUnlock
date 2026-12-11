@@ -1,5 +1,5 @@
-// Celeb.st VIP 解锁脚本
-// 解锁被锁定的视频内容，移除 locked: true 限制
+// Celeb.st VIP 解锁脚本 v2
+// 处理 HTML 页面中 data-page 属性内嵌的媒体数据 + JSON API 响应
 
 (function() {
     'use strict';
@@ -14,49 +14,33 @@
         const url = $.url.toLowerCase();
         let body = $response.body;
         
-        // 处理 gzip 压缩
-        const contentEncoding = $response.headers?.['content-encoding'] || $response.headers?.['Content-Encoding'] || '';
-        if (contentEncoding.includes('gzip')) {
-            // Loon 会自动解压，但以防万一
-            try {
-                const gzip = require('gzip');
-                body = gzip.decompress(body);
-            } catch (e) {
-                // 忽略解压错误
-            }
-        }
+        // 检查是否是 HTML 页面（包含 data-page 属性）
+        const isHTML = typeof body === 'string' && body.includes('data-page=');
+        const isJSON = typeof body === 'string' && (body.trim().startsWith('{') || body.trim().startsWith('['));
         
-        // 解析 JSON
-        let data;
-        try {
-            data = JSON.parse(body);
-        } catch (e) {
-            // 非 JSON 响应，跳过
+        if (isHTML) {
+            // 处理 HTML 页面中的 data-page 属性
+            body = unlockHTMLPage(body);
+        } else if (isJSON) {
+            // 处理 JSON API 响应
+            body = unlockJSON(body);
+        } else {
             $done({});
             return;
         }
         
-        const action = args.action || 'unlock';
-        
-        if (action === 'unlock' && url.includes('/api/v1/creator/') && url.includes('/media')) {
-            // 解锁创作者媒体列表 API
-            data = unlockMediaList(data);
-        } else if (action === 'unlock_page' && url.includes('/creator/') && url.includes('/videos')) {
-            // 解锁视频页面嵌入的数据
-            data = unlockVideoPage(data);
-        }
-        
-        // 重新编码
-        const newBody = JSON.stringify(data);
+        // 构建响应头
+        const headers = { ...($response.headers || {}) };
+        delete headers['content-encoding'];
+        delete headers['Content-Encoding'];
+        delete headers['content-length'];
+        delete headers['Content-Length'];
+        headers['Content-Length'] = Buffer.byteLength(body, 'utf8');
         
         $done({
-            status: $response.status,
-            headers: {
-                ...$response.headers,
-                'Content-Encoding': 'identity',
-                'Content-Length': Buffer.byteLength(newBody, 'utf8')
-            },
-            body: newBody
+            status: $response.status || 200,
+            headers: headers,
+            body: body
         });
         
     } catch (e) {
@@ -64,63 +48,64 @@
         $done({});
     }
     
-    function unlockMediaList(data) {
-        // 处理分页响应格式: { media: [...], pages: N, currentPage: N, ... }
-        // 或直接数组格式
-        let mediaArray = [];
-        let isPaginated = false;
+    function unlockHTMLPage(html) {
+        // 匹配 data-page="{...}" 属性（HTML 编码的 JSON）
+        // 格式: data-page="{&quot;component&quot;:&quot;Creator/Media&quot;,&quot;props&quot;:{...}}"
+        const dataPageRegex = /data-page="([^"]*)"/g;
+        let match;
+        let modified = false;
+        let result = html;
         
-        if (Array.isArray(data)) {
-            mediaArray = data;
-        } else if (data && Array.isArray(data.media)) {
-            mediaArray = data.media;
-            isPaginated = true;
-        } else if (data && Array.isArray(data.data)) {
-            mediaArray = data.data;
-            isPaginated = true;
-        }
-        
-        if (mediaArray.length > 0) {
-            mediaArray.forEach(item => {
-                if (item && typeof item === 'object') {
-                    // 解锁视频
-                    if (item.locked === true) {
-                        item.locked = false;
-                        // 如果有 video_id 但没有 src，尝试构造 m3u8 URL
-                        if (item.video_id && !item.src) {
-                            item.src = `https://m.yf921a.st/videos/${item.id}/video.m3u8`;
-                        }
-                    }
-                    // 解锁图片（如果有类似字段）
-                    if (item.image_locked === true) {
-                        item.image_locked = false;
-                    }
-                    // 移除 preview 限制
-                    if (item.preview && item.preview.seconds) {
-                        item.preview.seconds = item.duration || item.preview.seconds;
-                    }
+        while ((match = dataPageRegex.exec(html)) !== null) {
+            const encodedJSON = match[1];
+            if (encodedJSON.includes('media') || encodedJSON.includes('locked')) {
+                // 解码 HTML 实体
+                const jsonStr = encodedJSON
+                    .replace(/&quot;/g, '"')
+                    .replace(/&amp;/g, '&')
+                    .replace(/&lt;/g, '<')
+                    .replace(/&gt;/g, '>')
+                    .replace(/&#039;/g, "'");
+                
+                try {
+                    const data = JSON.parse(jsonStr);
+                    unlockNestedMedia(data);
+                    
+                    // 重新编码为 HTML 实体
+                    const newJSON = JSON.stringify(data);
+                    const newEncoded = newJSON
+                        .replace(/&/g, '&amp;')
+                        .replace(/"/g, '&quot;')
+                        .replace(/</g, '&lt;')
+                        .replace(/>/g, '&gt;');
+                    
+                    result = result.replace(match[0], 'data-page="' + newEncoded + '"');
+                    modified = true;
+                } catch (e) {
+                    // JSON 解析失败，尝试直接替换 locked 字段
                 }
-            });
-            
-            if (isPaginated) {
-                data.media = mediaArray;
-                if (data.data) data.data = mediaArray;
-            } else {
-                data = mediaArray;
             }
         }
         
-        return data;
+        // 如果 data-page 处理失败，直接对 HTML 做文本替换
+        if (!modified) {
+            // 替换 "locked":true 为 "locked":false（JSON 格式）
+            result = result.replace(/"locked":\s*true/g, '"locked":false');
+            // 替换 &quot;locked&quot;:true（HTML 编码格式）
+            result = result.replace(/&quot;locked&quot;:\s*true/g, '&quot;locked&quot;:false');
+        }
+        
+        return result;
     }
     
-    function unlockVideoPage(data) {
-        // 视频页面通常返回 HTML，但可能包含内嵌 JSON 数据
-        // 如果是 JSON 格式的页面数据
-        if (typeof data === 'object' && data !== null) {
-            // 递归解锁所有嵌套的 media 数组
+    function unlockJSON(body) {
+        try {
+            let data = JSON.parse(body);
             unlockNestedMedia(data);
+            return JSON.stringify(data);
+        } catch (e) {
+            return body;
         }
-        return data;
     }
     
     function unlockNestedMedia(obj) {
@@ -128,13 +113,20 @@
         
         for (const key of Object.keys(obj)) {
             const value = obj[key];
+            
             if (Array.isArray(value)) {
+                // 处理 media 数组
                 value.forEach(item => {
-                    if (item && typeof item === 'object' && item.locked === true) {
-                        item.locked = false;
-                        if (item.video_id && !item.src) {
-                            item.src = `https://m.yf921a.st/videos/${item.id}/video.m3u8`;
+                    if (item && typeof item === 'object') {
+                        if (item.locked === true) {
+                            item.locked = false;
+                            // 补全 m3u8 URL
+                            if (item.video_id && !item.src) {
+                                item.src = 'https://m.yf921a.st/videos/' + item.id + '/video.m3u8';
+                            }
                         }
+                        // 递归处理嵌套对象
+                        unlockNestedMedia(item);
                     }
                 });
             } else if (value && typeof value === 'object') {
